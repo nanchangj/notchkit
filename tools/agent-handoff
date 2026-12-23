@@ -1,0 +1,30 @@
+#!/bin/bash
+# agent-handoff: DSH 与 Codex 共用的任务交接本（HANDOFF.md）
+# 用法：
+#   agent-handoff show
+#   agent-handoff note "这次做了什么 / 下次从哪里继续"
+#   agent-handoff reset  # 清空旧记录（谨慎）
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+FILE="$ROOT/HANDOFF.md"
+cmd="${1:-show}"
+case "$cmd" in
+  show)
+    if [ -f "$FILE" ]; then cat "$FILE"; else echo "还没有 HANDOFF.md"; fi
+    ;;
+  note)
+    shift
+    msg="${*:-}"
+    [ -z "$msg" ] && { echo "用法：agent-handoff note \"内容\""; exit 2; }
+    [ -f "$FILE" ] || printf '# 会话交接本（DSH ↔ Codex）\n\n' > "$FILE"
+    printf '\n## %s\n\n- %s\n' "$(date '+%Y-%m-%d %H:%M')" "$msg" >> "$FILE"
+    echo "已写入 HANDOFF.md"
+    ;;
+  reset)
+    printf '# 会话交接本（DSH ↔ Codex）\n\n' > "$FILE"
+    echo "已重置 HANDOFF.md"
+    ;;
+  *)
+    echo "用法：agent-handoff show | note \"内容\" | reset"; exit 2
+    ;;
+esac

@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""DSH 与 Codex CLI 共用的本地任务桥。"""
+
+import argparse
+import fcntl
+import json
+import os
+import subprocess
+import sys
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = Path(os.environ.get("AGENT_BRIDGE_DIR", ROOT / ".coordination"))
+DATA_FILE = DATA_DIR / "bridge.json"
+LOCK_FILE = DATA_DIR / "bridge.lock"
+
+
+def now_text():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def default_actor(explicit=None):
+    return explicit or os.environ.get("AGENT_BRIDGE_ACTOR") or "dsh"
+
+
+def empty_data():
+    return {"version": 1, "nextId": 1, "tasks": []}
+
+
+def load_data():
+    if not DATA_FILE.exists():
+        return empty_data()
+    with DATA_FILE.open(encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict) or not isinstance(data.get("tasks"), list):
+        raise RuntimeError("协作队列文件格式无效")
+    data.setdefault("version", 1)
+    data.setdefault("nextId", len(data["tasks"]) + 1)
+    return data
+
+
+def save_data(data):
+    DATA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = DATA_FILE.with_name(f"bridge.json.tmp.{os.getpid()}")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, DATA_FILE)
+
+
+@contextmanager
+def locked_data():
+    DATA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with LOCK_FILE.open("a+", encoding="utf-8") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        data = load_data()
+        try:
+            yield data
+            save_data(data)
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def find_task(data, task_id):
+    for task in data["tasks"]:
+        if task["id"] == task_id:
+            return task
+    raise KeyError(task_id)
+
+
+def add_event(task, actor, text, kind="note"):
+    task.setdefault("history", []).append({"at": now_text(), "by": actor, "kind": kind, "text": text})
+    task["updatedAt"] = now_text()
+
+
+PRIORITY = {"high": 0, "normal": 1, "low": 2}
+STATUS_LABEL = {"pending": "待处理", "working": "进行中", "done": "已完成"}
+
+
+def sorted_tasks(tasks):
+    return sorted(tasks, key=lambda t: (t.get("status") == "done", PRIORITY.get(t.get("priority", "normal"), 1), t.get("id", "")))
+
+
+def append_handoff(task):
+    if os.environ.get("AGENT_BRIDGE_NO_HANDOFF") == "1":
+        return
+    helper = ROOT / "tools" / "agent-handoff"
+    if helper.exists() and os.access(helper, os.X_OK):
+        note = f"协作任务 {task['id']}：{task['title']} → {task.get('result', '')}"
+        try:
+            subprocess.run([str(helper), "note", note], cwd=ROOT, timeout=15, check=False)
+        except Exception as exc:
+            print(f"警告：写入 HANDOFF 失败：{exc}", file=sys.stderr)
+
+
+def cmd_add(args):
+    actor = default_actor(args.by)
+    with locked_data() as data:
+        task_id = f"t{data['nextId']:04d}"
+        data["nextId"] += 1
+        task = {
+            "id": task_id,
+            "title": args.title,
+            "detail": args.detail or "",
+            "status": "pending",
+            "priority": args.priority,
+            "createdBy": actor,
+            "owner": None,
+            "createdAt": now_text(),
+            "updatedAt": now_text(),
+            "result": "",
+            "history": [{"at": now_text(), "by": actor, "kind": "created", "text": "创建任务"}],
+        }
+        data["tasks"].append(task)
+    print(f"已加入队列：{task_id} · {args.title}（{args.priority}）")
+
+
+def cmd_list(args):
+    with locked_data() as data:
+        tasks = sorted_tasks(data["tasks"])
+    if args.status:
+        tasks = [t for t in tasks if t["status"] == args.status]
+    if not tasks:
+        print("队列为空")
+        return
+    for task in tasks:
+        owner = f" · {task['owner']}" if task.get("owner") else ""
+        print(f"{task['id']}  {STATUS_LABEL.get(task['status'], task['status']):4}  {task['priority']:6}{owner}  {task['title']}")
+
+
+def prompt_text(task):
+    lines = [
+        f"请接手协作任务 {task['id']}：{task['title']}",
+        f"来源：{task.get('createdBy', '未知')} · 优先级：{task.get('priority', 'normal')}",
+    ]
+    if task.get("detail"):
+        lines.append(f"详细要求：\n{task['detail']}")
+    lines += [
+        f"工作目录：{ROOT}",
+        "开始前先读 AGENTS.md、HANDOFF.md，以及与任务相关的当前文件。",
+        f"完成并验证后运行：{ROOT}/tools/agent-bridge finish {task['id']} \"完成结果\" --by codex",
+    ]
+    return "\n".join(lines)
+
+
+def cmd_next(args):
+    actor = default_actor(args.by)
+    with locked_data() as data:
+        pending = [t for t in data["tasks"] if t["status"] == "pending"]
+        if not pending:
+            print("没有待处理任务")
+            return
+        task = sorted_tasks(pending)[0]
+        if args.claim:
+            task["status"] = "working"
+            task["owner"] = actor
+            add_event(task, actor, "领取任务", "claimed")
+        print(prompt_text(task))
+
+
+def cmd_claim(args):
+    actor = default_actor(args.by)
+    with locked_data() as data:
+        task = find_task(data, args.id)
+        status = task.get("status")
+        owner = task.get("owner")
+        if status == "working" and (owner or "").casefold() == actor.casefold():
+            print(f"{task['id']} 已由 {actor} 领取，无需重复操作")
+            return
+        if status != "pending":
+            if status == "working":
+                raise RuntimeError(f"任务 {task['id']} 已由 {owner or '其他成员'} 领取，不能重复领取")
+            raise RuntimeError(f"任务 {task['id']} 状态为 {STATUS_LABEL.get(status, status)}，不能领取；如需继续请先 reopen")
+        task["status"] = "working"
+        task["owner"] = actor
+        add_event(task, actor, "领取任务", "claimed")
+    print(f"{task['id']} 已由 {actor} 领取")
+
+
+def cmd_update(args):
+    actor = default_actor(args.by)
+    with locked_data() as data:
+        task = find_task(data, args.id)
+        if task.get("status") == "done":
+            raise RuntimeError(f"任务 {task['id']} 已完成；如需继续修改请先 reopen")
+        add_event(task, actor, args.text, "update")
+    print(f"{task['id']} 已更新：{args.text}")
+
+
+def cmd_finish(args):
+    actor = default_actor(args.by)
+    with locked_data() as data:
+        task = find_task(data, args.id)
+        status = task.get("status")
+        if status == "pending":
+            raise RuntimeError(f"任务 {task['id']} 尚未领取，请先 claim 后再 finish")
+        if status == "done":
+            raise RuntimeError(f"任务 {task['id']} 已完成；如需修改结果请先 reopen")
+        task["status"] = "done"
+        task["owner"] = actor
+        task["result"] = args.result
+        add_event(task, actor, args.result, "finished")
+    append_handoff(task)
+    print(f"{task['id']} 已完成：{args.result}")
+
+
+def cmd_reopen(args):
+    actor = default_actor(args.by)
+    with locked_data() as data:
+        task = find_task(data, args.id)
+        task["status"] = "pending"
+        task["owner"] = None
+        add_event(task, actor, args.reason or "重新打开", "reopened")
+    print(f"{task['id']} 已重新加入待处理队列")
+
+
+def cmd_show(args):
+    with locked_data() as data:
+        task = find_task(data, args.id)
+    print(f"任务：{task['id']} · {task['title']}")
+    print(f"状态：{STATUS_LABEL.get(task['status'], task['status'])} · 负责人：{task.get('owner') or '未领取'}")
+    print(f"优先级：{task.get('priority', 'normal')} · 来源：{task.get('createdBy', '未知')}")
+    print(f"创建：{task.get('createdAt')} · 更新：{task.get('updatedAt')}")
+    if task.get("detail"):
+        print(f"\n详细要求：\n{task['detail']}")
+    if task.get("result"):
+        print(f"\n结果：\n{task['result']}")
+    if task.get("history"):
+        print("\n记录：")
+        for item in task["history"]:
+            print(f"  {item['at']} · {item['by']} · {item['text']}")
+
+
+def cmd_status(_args):
+    with locked_data() as data:
+        tasks = data["tasks"]
+    counts = {key: sum(1 for t in tasks if t["status"] == key) for key in ("pending", "working", "done")}
+    print(f"待处理 {counts['pending']} · 进行中 {counts['working']} · 已完成 {counts['done']} · 总计 {len(tasks)}")
+    print(f"队列文件：{DATA_FILE}")
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description="DSH 与 Codex CLI 的本地任务协作桥")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("add", help="新增任务")
+    p.add_argument("title")
+    p.add_argument("--detail", default="")
+    p.add_argument("--priority", choices=["high", "normal", "low"], default="normal")
+    p.add_argument("--by", default=None)
+    p.set_defaults(func=cmd_add)
+
+    p = sub.add_parser("list", help="查看任务")
+    p.add_argument("--status", choices=["pending", "working", "done"])
+    p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("next", help="读取下一个任务")
+    p.add_argument("--claim", action="store_true")
+    p.add_argument("--by", default=None)
+    p.set_defaults(func=cmd_next)
+
+    p = sub.add_parser("claim", help="领取任务")
+    p.add_argument("id")
+    p.add_argument("--by", default=None)
+    p.set_defaults(func=cmd_claim)
+
+    p = sub.add_parser("update", help="写进度说明")
+    p.add_argument("id")
+    p.add_argument("text")
+    p.add_argument("--by", default=None)
+    p.set_defaults(func=cmd_update)
+
+    p = sub.add_parser("finish", help="完成任务")
+    p.add_argument("id")
+    p.add_argument("result")
+    p.add_argument("--by", default=None)
+    p.set_defaults(func=cmd_finish)
+
+    p = sub.add_parser("reopen", help="重新打开任务")
+    p.add_argument("id")
+    p.add_argument("reason", nargs="?", default="")
+    p.add_argument("--by", default=None)
+    p.set_defaults(func=cmd_reopen)
+
+    p = sub.add_parser("show", help="查看任务详情")
+    p.add_argument("id")
+    p.set_defaults(func=cmd_show)
+
+    p = sub.add_parser("status", help="查看队列统计")
+    p.set_defaults(func=cmd_status)
+    return parser
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        args.func(args)
+    except KeyError as exc:
+        print(f"找不到任务：{exc.args[0]}", file=sys.stderr)
+        return 1
+    except (OSError, RuntimeError, json.JSONDecodeError) as exc:
+        print(f"agent-bridge 错误：{exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

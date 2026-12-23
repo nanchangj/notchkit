@@ -1,0 +1,85 @@
+#!/bin/bash
+# 构建、签名并原子替换留海板。
+# 仅构建不安装：NOTCHSTATS_BUILD_ONLY=1 tools/install-app
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+SOURCE_APP="$ROOT/NotchStats/NotchStats.app"
+APP="$HOME/Applications/留海板.app"
+COMPAT_SDK="/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk"
+BUILD_BIN="/private/tmp/notchstats-build.$$"
+STAGE="${APP}.new.$$"
+BACKUP="${APP}.backup.$$"
+BUILD_ID="$(date +%Y%m%d.%H%M%S)"
+
+cleanup() {
+  rm -f "$BUILD_BIN"
+  rm -rf "$STAGE"
+  if [[ ! -d "$APP" && -d "$BACKUP" ]]; then mv "$BACKUP" "$APP"; fi
+  rm -rf "$BACKUP"
+}
+trap cleanup EXIT
+
+cd "$ROOT"
+mkdir -p "$HOME/.notchkit"
+printf '%s\n' "$ROOT" > "$HOME/.notchkit/project-root"
+BUILD_ARGS=(-O -module-cache-path /private/tmp/notchstats-module-cache -framework Cocoa -target "$(uname -m)-apple-macos13.0")
+if [[ -d "$COMPAT_SDK" ]]; then BUILD_ARGS+=(-sdk "$COMPAT_SDK"); fi
+
+echo "1/5 编译…"
+swiftc "${BUILD_ARGS[@]}" NotchStats/main.swift -o "$BUILD_BIN"
+mkdir -p "$SOURCE_APP/Contents/MacOS"
+mv "$BUILD_BIN" "$SOURCE_APP/Contents/MacOS/NotchStats"
+chmod +x "$SOURCE_APP/Contents/MacOS/NotchStats"
+
+echo "2/5 写入构建号 $BUILD_ID 并签名…"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 1.0" "$SOURCE_APP/Contents/Info.plist" >/dev/null 2>&1 || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_ID" "$SOURCE_APP/Contents/Info.plist" >/dev/null 2>&1 || true
+# 把项目资源（logo、音效等）同步进 App；否则新资源不会进签名包
+if [[ -d "$ROOT/NotchStats/Resources" ]]; then
+  mkdir -p "$SOURCE_APP/Contents/Resources"
+  cp -R "$ROOT/NotchStats/Resources/." "$SOURCE_APP/Contents/Resources/"
+fi
+codesign --force --sign - "$SOURCE_APP" >/dev/null 2>&1
+codesign --verify --deep --strict "$SOURCE_APP"
+
+if [[ "${NOTCHSTATS_BUILD_ONLY:-0}" == "1" ]]; then
+  echo "已仅构建：${SOURCE_APP}（${BUILD_ID}）"
+  exit 0
+fi
+
+echo "3/5 关闭所有留海板实例…"
+pkill -x NotchStats 2>/dev/null || true
+for _ in {1..30}; do
+  pgrep -x NotchStats >/dev/null 2>&1 || break
+  sleep 0.1
+done
+if pgrep -x NotchStats >/dev/null 2>&1; then
+  pkill -9 -x NotchStats 2>/dev/null || true
+  sleep 0.2
+fi
+
+echo "4/5 原子替换正式 App…"
+mkdir -p "$(dirname "$APP")"
+rm -rf "$STAGE" "$BACKUP"
+ditto "$SOURCE_APP" "$STAGE"
+if [[ -d "$APP" ]]; then mv "$APP" "$BACKUP"; fi
+if ! mv "$STAGE" "$APP"; then
+  if [[ -d "$BACKUP" ]]; then mv "$BACKUP" "$APP"; fi
+  echo "替换失败，已恢复旧版" >&2
+  exit 1
+fi
+rm -rf "$BACKUP"
+
+echo "5/5 校验并启动…"
+codesign --verify --deep --strict "$APP"
+SOURCE_HASH="$(shasum -a 256 "$SOURCE_APP/Contents/MacOS/NotchStats" | awk '{print $1}')"
+INSTALLED_HASH="$(shasum -a 256 "$APP/Contents/MacOS/NotchStats" | awk '{print $1}')"
+if [[ "$SOURCE_HASH" != "$INSTALLED_HASH" ]]; then
+  echo "校验失败：安装后的二进制与构建产物不一致" >&2
+  exit 1
+fi
+open -n "$APP"
+echo "已安装并打开：$APP"
+echo "构建号：$BUILD_ID"
+echo "SHA-256：$INSTALLED_HASH"

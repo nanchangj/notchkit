@@ -1,0 +1,26 @@
+#!/bin/bash
+# 构建并安装「刘海休眠」到 ~/Applications/刘海休眠.app
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+APP="$HOME/Applications/刘海休眠.app"
+STAGE="${APP}.new.$$"
+BUILD_BIN="/private/tmp/notchsleep-build.$$"
+cleanup() { rm -f "$BUILD_BIN"; rm -rf "$STAGE"; }
+trap cleanup EXIT
+ROOT="$ROOT" APP="$APP" STAGE="$STAGE" BUILD_BIN="$BUILD_BIN" /bin/bash -c '
+set -euo pipefail
+cd "$ROOT"
+mkdir -p NotchSleep/NotchSleep.app/Contents/MacOS
+swiftc -O -framework Cocoa NotchSleep/main.swift -o "$BUILD_BIN"
+mv "$BUILD_BIN" NotchSleep/NotchSleep.app/Contents/MacOS/NotchSleep
+chmod +x NotchSleep/NotchSleep.app/Contents/MacOS/NotchSleep
+codesign --force --sign - NotchSleep/NotchSleep.app >/dev/null 2>&1
+pkill -x NotchSleep 2>/dev/null || true
+mkdir -p "$(dirname "$APP")"
+rm -rf "$STAGE"
+ditto NotchSleep/NotchSleep.app "$STAGE"
+rm -rf "$APP"
+mv "$STAGE" "$APP"
+open -n "$APP"
+echo "已安装并打开：$APP"
+'

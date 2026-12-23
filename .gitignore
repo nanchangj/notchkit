@@ -1,0 +1,25 @@
+.DS_Store
+
+# 构建产物
+NotchStats/NotchStats.app/Contents/MacOS/
+NotchStats/NotchStats.app/Contents/_CodeSignature/
+NotchSleep/NotchSleep.app/Contents/MacOS/
+NotchSleep/NotchSleep.app/Contents/_CodeSignature/
+*.dSYM/
+.build/
+build/
+
+# 本地运行数据（不要提交个人队列 / 进度 / 密钥）
+.coordination/
+.notchstats/
+HANDOFF.md
+CODEX_SYNC.md
+AGENTS.md
+COLLABORATION.md
+.env
+*.local
+*.key
+*.pem
+*api_key*
+*apikey*
+backups/

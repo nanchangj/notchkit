@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+# notch-progress: 更新「小新进度」，供刘海状态 App 读取；完成时 App 会自动弹窗 + 叮一声。
+# 用法：
+#   notch-progress start "任务标题" [总步数]
+#   notch-progress step 2 ["这一步在做什么"]
+#   notch-progress done ["完成说明"]
+#   notch-progress status
+import json, os, sys, time
+
+LEGACY_PATH = os.path.expanduser("~/Library/Application Support/NotchStats/progress.json")
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+PATH = os.path.join(PROJECT_DIR, ".notchstats", "progress.json")
+
+def load_file(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return {
+            "title": d.get("title", "工作中"),
+            "detail": d.get("detail", ""),
+            "done": bool(d.get("done", False)),
+            "step": int(d.get("step", 0)),
+            "total": int(d.get("total", 0)),
+            "updatedAt": float(d.get("updatedAt", time.time())),
+        }
+    except Exception:
+        return None
+
+def load():
+    items = [x for x in (load_file(PATH), load_file(LEGACY_PATH)) if x]
+    if items:
+        return max(items, key=lambda d: d.get("updatedAt", 0))
+    return {"title": "工作中", "detail": "", "done": False, "step": 0, "total": 0, "updatedAt": time.time()}
+
+def save_file(path, d):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+def save(d):
+    save_file(PATH, d)
+    try:
+        save_file(LEGACY_PATH, d)
+    except OSError:
+        pass
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(__doc__ or "用法：notch-progress start/step/done/status")
+        print("文件：", PATH)
+        return 0
+    cmd = args[0]
+    if cmd == "status":
+        d = load()
+        print(json.dumps(d, ensure_ascii=False, indent=2))
+        print(f"{d['title']} · {d['step']}/{d['total']} · {'已完成' if d['done'] else '进行中'}")
+        return 0
+    if cmd == "start":
+        title = args[1] if len(args) > 1 else "任务"
+        total = int(args[2]) if len(args) > 2 and args[2].isdigit() else 3
+        d = {"title": title, "detail": "开始", "done": False, "step": 0, "total": total, "updatedAt": time.time()}
+        save(d)
+        print(f"已开始：{title}（0/{total}）")
+        return 0
+    if cmd == "step":
+        if len(args) < 2 or not args[1].isdigit():
+            print("用法：notch-progress step N [说明]"); return 2
+        step = int(args[1])
+        d = load()
+        step = max(0, min(step, d["total"] or step))
+        d["step"] = step
+        d["done"] = False
+        if len(args) > 2:
+            d["detail"] = " ".join(args[2:])
+        d["updatedAt"] = time.time()
+        save(d)
+        print(f"进度：{d['title']} {step}/{d['total']}")
+        return 0
+    if cmd == "done":
+        d = load()
+        d["done"] = True
+        if d["total"] > 0:
+            d["step"] = d["total"]
+        if len(args) > 1:
+            d["detail"] = " ".join(args[1:])
+        else:
+            d["detail"] = "已完成"
+        d["updatedAt"] = time.time()
+        save(d)
+        print(f"已完成：{d['title']}（App 会自动弹窗 + 叮一声）")
+        return 0
+    print("未知命令：", cmd)
+    print("用法：notch-progress start/step/done/status")
+    return 2
+
+if __name__ == "__main__":
+    sys.exit(main())
