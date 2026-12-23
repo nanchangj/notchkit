@@ -55,7 +55,7 @@ AI 日报、20 篇内置文章、60 道小测、4 周路线、收藏、错题本
 ### 构建并安装
 
 ```bash
-git clone https://github.com/<your-account>/notchkit.git ~/notchkit
+git clone https://github.com/nanchangj/notchkit.git ~/notchkit
 cd ~/notchkit
 ./tools/install-app
 ```
